@@ -16,6 +16,8 @@ from engine.db import SessionLocal, Run, StepRun, User, Job, UserJob
 from engine.executor import run_workflow
 from run_job_alert import workflow, REGISTRY
 
+from engine.job_status import set_job_status
+
 app = FastAPI()
 
 API_KEY = os.environ.get("API_KEY")
@@ -223,22 +225,12 @@ class StatusBody(BaseModel):
 
 @app.put("/jobs/{job_id}/status")
 def set_status(job_id: int, body: StatusBody, user_id: int = Depends(require_user)):
-    if body.status not in {"saved", "applied", "ignored", "none"}:
+    try:
+        return set_job_status(user_id, job_id, body.status)
+    except ValueError:
         raise HTTPException(status_code=422, detail="Invalid status")
-    with SessionLocal() as s:
-        if not s.get(Job, job_id):
-            raise HTTPException(status_code=404, detail="Job not found")
-        row = s.query(UserJob).filter_by(user_id=user_id, job_id=job_id).first()
-        if body.status == "none":
-            if row:
-                s.delete(row)
-        elif row:
-            row.status = body.status
-            row.updated_at = datetime.datetime.utcnow()
-        else:
-            s.add(UserJob(user_id=user_id, job_id=job_id, status=body.status))
-        s.commit()
-    return {"job_id": job_id, "status": body.status}
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Job not found")
 
 
 @app.get("/stats")
