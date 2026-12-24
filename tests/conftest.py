@@ -73,3 +73,12 @@ def seeded_jobs():
         s.add_all(rows)
         s.commit()
         return {j.job_id: j.id for j in rows}
+
+import sys
+import pytest
+
+@pytest.fixture(autouse=True)
+def no_cache(monkeypatch):
+    main = sys.modules.get("api.main")
+    if main:
+        monkeypatch.setattr(main, "cached", lambda key, load: load())
