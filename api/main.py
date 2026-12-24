@@ -9,6 +9,8 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_
+from sqlalchemy import select
+from sqlalchemy.orm import aliased
 from starlette.middleware.sessions import SessionMiddleware
 
 from api.auth import hash_password, verify_password
@@ -199,25 +201,24 @@ def search_jobs(
         for word in q.split():
             query = query.filter(Job.title.op("~*")(rf"\m{re.escape(word)}\M"))
 
-        total = query.count()
-        jobs = (query.order_by(Job.first_seen.desc(), Job.id.desc())
+        mine = aliased(UserJob)
+        my_status = (select(mine.status)
+                     .where(mine.job_id == Job.id, mine.user_id == user_id)
+                     .correlate(Job).scalar_subquery())
+        rows = (query.add_columns(my_status, func.count().over())
+                     .order_by(Job.first_seen.desc(), Job.id.desc())
                      .offset((page - 1) * per_page).limit(per_page).all())
-
-        marks = {
-            uj.job_id: uj.status
-            for uj in s.query(UserJob).filter(
-                UserJob.user_id == user_id, UserJob.job_id.in_([j.id for j in jobs]))
-        }
+        total = rows[0][2] if rows else query.count()
         return {
             "total": total, "page": page, "per_page": per_page,
             "jobs": [
                 {"id": j.id, "title": j.title, "company": j.company, "url": j.url,
                  "location": j.location, "first_seen": j.first_seen,
-                 "is_open": j.is_open, "my_status": marks.get(j.id),
+                 "is_open": j.is_open, "my_status": status_,
                  "source": j.source, "level": j.level}
-                for j in jobs
+                for j, status_, _ in rows
             ],
-        }
+        }       
 
 class StatusBody(BaseModel):
     status: str

@@ -17,7 +17,8 @@ if _url.startswith("postgresql://"):
 
 DATABASE_URL = _url
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300,
+                       pool_size=20, max_overflow=20)
 SessionLocal = sessionmaker(bind=engine)
 Base = declarative_base()
 
