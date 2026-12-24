@@ -1,3 +1,5 @@
+import pytest
+pytest.importorskip("mcp")
 import asyncio
 import sys
 from mcp import ClientSession, StdioServerParameters
