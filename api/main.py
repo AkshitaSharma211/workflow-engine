@@ -122,6 +122,7 @@ def signup(creds: Credentials, request: Request):
         user = User(email=email, password_hash=hash_password(creds.password))
         s.add(user)
         s.commit()
+        _cache.pop(("marks", user.id), None)
         request.session["user_id"] = user.id
     return {"email": email}
 
@@ -159,6 +160,19 @@ def me(request: Request):
 # ---------- jobs ----------
 ENTRY_RE = r"\m(intern|interns|internship|trainee|apprentice|junior|jr|graduate|fresher|entry)\M"
 SENIOR_RE = r"\m(senior|sr|staff|principal|lead|manager|director|head|vp)\M"
+
+import time
+_cache = {}
+
+def cached(key, load):
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    value = load()
+    if len(_cache) > 500:
+        _cache.clear()
+    _cache[key] = (time.time(), value)
+    return value
 
 
 @app.get("/jobs")
@@ -201,24 +215,22 @@ def search_jobs(
         for word in q.split():
             query = query.filter(Job.title.op("~*")(rf"\m{re.escape(word)}\M"))
 
-        mine = aliased(UserJob)
-        my_status = (select(mine.status)
-                     .where(mine.job_id == Job.id, mine.user_id == user_id)
-                     .correlate(Job).scalar_subquery())
-        rows = (query.add_columns(my_status, func.count().over())
-                     .order_by(Job.first_seen.desc(), Job.id.desc())
-                     .offset((page - 1) * per_page).limit(per_page).all())
-        total = rows[0][2] if rows else query.count()
-        return {
-            "total": total, "page": page, "per_page": per_page,
-            "jobs": [
-                {"id": j.id, "title": j.title, "company": j.company, "url": j.url,
-                 "location": j.location, "first_seen": j.first_seen,
-                 "is_open": j.is_open, "my_status": status_,
-                 "source": j.source, "level": j.level}
-                for j, status_, _ in rows
-            ],
-        }       
+        def load():
+            rows = (query.add_columns(func.count().over())
+                         .order_by(Job.first_seen.desc(), Job.id.desc())
+                         .offset((page - 1) * per_page).limit(per_page).all())
+            total = rows[0][1] if rows else query.count()
+            fields = ("id", "title", "company", "url", "location",
+                      "first_seen", "is_open", "source", "level")
+            return total, [{f: getattr(j, f) for f in fields} for j, _ in rows]
+
+        key = (q, company, source, entry, remote, days, open_only, page, per_page)
+        total, jobs = load() if status else cached(key, load)
+        marks = cached(("marks", user_id), lambda: {
+            u.job_id: u.status
+            for u in s.query(UserJob).filter(UserJob.user_id == user_id)})
+        return {"total": total, "page": page, "per_page": per_page,
+                "jobs": [{**j, "my_status": marks.get(j["id"])} for j in jobs]}  
 
 class StatusBody(BaseModel):
     status: str
@@ -227,7 +239,9 @@ class StatusBody(BaseModel):
 @app.put("/jobs/{job_id}/status")
 def set_status(job_id: int, body: StatusBody, user_id: int = Depends(require_user)):
     try:
-        return set_job_status(user_id, job_id, body.status)
+        result = set_job_status(user_id, job_id, body.status)
+        _cache.pop(("marks", user_id), None)
+        return result
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid status")
     except LookupError:
