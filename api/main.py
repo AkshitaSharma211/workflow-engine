@@ -9,12 +9,16 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_
+from sqlalchemy import select
+from sqlalchemy.orm import aliased
 from starlette.middleware.sessions import SessionMiddleware
 
 from api.auth import hash_password, verify_password
 from engine.db import SessionLocal, Run, StepRun, User, Job, UserJob
 from engine.executor import run_workflow
 from run_job_alert import workflow, REGISTRY
+
+from engine.job_status import set_job_status
 
 app = FastAPI()
 
@@ -197,25 +201,24 @@ def search_jobs(
         for word in q.split():
             query = query.filter(Job.title.op("~*")(rf"\m{re.escape(word)}\M"))
 
-        total = query.count()
-        jobs = (query.order_by(Job.first_seen.desc(), Job.id.desc())
+        mine = aliased(UserJob)
+        my_status = (select(mine.status)
+                     .where(mine.job_id == Job.id, mine.user_id == user_id)
+                     .correlate(Job).scalar_subquery())
+        rows = (query.add_columns(my_status, func.count().over())
+                     .order_by(Job.first_seen.desc(), Job.id.desc())
                      .offset((page - 1) * per_page).limit(per_page).all())
-
-        marks = {
-            uj.job_id: uj.status
-            for uj in s.query(UserJob).filter(
-                UserJob.user_id == user_id, UserJob.job_id.in_([j.id for j in jobs]))
-        }
+        total = rows[0][2] if rows else query.count()
         return {
             "total": total, "page": page, "per_page": per_page,
             "jobs": [
                 {"id": j.id, "title": j.title, "company": j.company, "url": j.url,
                  "location": j.location, "first_seen": j.first_seen,
-                 "is_open": j.is_open, "my_status": marks.get(j.id),
+                 "is_open": j.is_open, "my_status": status_,
                  "source": j.source, "level": j.level}
-                for j in jobs
+                for j, status_, _ in rows
             ],
-        }
+        }       
 
 class StatusBody(BaseModel):
     status: str
@@ -223,22 +226,12 @@ class StatusBody(BaseModel):
 
 @app.put("/jobs/{job_id}/status")
 def set_status(job_id: int, body: StatusBody, user_id: int = Depends(require_user)):
-    if body.status not in {"saved", "applied", "ignored", "none"}:
+    try:
+        return set_job_status(user_id, job_id, body.status)
+    except ValueError:
         raise HTTPException(status_code=422, detail="Invalid status")
-    with SessionLocal() as s:
-        if not s.get(Job, job_id):
-            raise HTTPException(status_code=404, detail="Job not found")
-        row = s.query(UserJob).filter_by(user_id=user_id, job_id=job_id).first()
-        if body.status == "none":
-            if row:
-                s.delete(row)
-        elif row:
-            row.status = body.status
-            row.updated_at = datetime.datetime.utcnow()
-        else:
-            s.add(UserJob(user_id=user_id, job_id=job_id, status=body.status))
-        s.commit()
-    return {"job_id": job_id, "status": body.status}
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Job not found")
 
 
 @app.get("/stats")
